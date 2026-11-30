@@ -216,17 +216,30 @@ const OPENCODE_PLUGIN_SERVER: &str = include_str!("../plugin/opencode/index.ts")
 const OPENCODE_PLUGIN_TUI: &str = include_str!("../plugin/opencode/tui.ts");
 const PI_EXTENSION: &str = include_str!("../plugin/pi-agent/code-trace.ts");
 
+/// The opencode config directory: `$OPENCODE_CONFIG_DIR` when set (opencode's
+/// own override — the same one `ai-plugins/opencode/install.sh` honours),
+/// else `$HOME/.config/opencode`. The plugin must be written wherever
+/// opencode actually loads plugins from, so the installer resolves this
+/// instead of assuming the default location. An empty value counts as unset,
+/// matching install.sh's `${OPENCODE_CONFIG_DIR:-...}` defaulting.
+fn opencode_config_dir(home: &Path) -> PathBuf {
+    match std::env::var_os("OPENCODE_CONFIG_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => home.join(".config").join("opencode"),
+    }
+}
+
 /// The opencode v2 plugin directory, auto-loaded by opencode at startup.
-fn opencode_plugin_dir(home: &Path) -> PathBuf {
-    home.join(".config/opencode/plugins/code-trace")
+fn opencode_plugin_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("plugins").join("code-trace")
 }
 
 /// The v1 single-file plugin this installer used to write. Removed on
 /// install: opencode still loads it alongside the new directory, and the v1
 /// export shape fails on opencode v2 with "Plugin must export a default
 /// definition with an id and an effect or setup function".
-fn opencode_legacy_plugin_path(home: &Path) -> PathBuf {
-    home.join(".config/opencode/plugins/code-trace.ts")
+fn opencode_legacy_plugin_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("plugins").join("code-trace.ts")
 }
 
 fn pi_extension_path(home: &Path) -> PathBuf {
@@ -234,14 +247,14 @@ fn pi_extension_path(home: &Path) -> PathBuf {
 }
 
 /// OpenCode is considered present if its config directory (or config file)
-/// exists under `home`, or if an executable `opencode` is on `path` (a
-/// colon-separated PATH string). The binary check matters on a fresh machine:
+/// exists, or if an executable `opencode` is on `path` (a colon-separated
+/// PATH string). The binary check matters on a fresh machine:
 /// `~/.config/opencode` is only created when opencode first *runs*, but a
 /// bootstrap that installs opencode and then code-trace still wants the
 /// plugin wired up before that first run.
-fn opencode_detected(home: &Path, path: &str) -> bool {
-    home.join(".config/opencode").is_dir()
-        || home.join(".config/opencode/opencode.json").is_file()
+fn opencode_detected(config_dir: &Path, path: &str) -> bool {
+    config_dir.is_dir()
+        || config_dir.join("opencode.json").is_file()
         || binary_on_path(path, "opencode")
 }
 
@@ -454,7 +467,7 @@ fn install_if_detected(
 /// Install the opencode plugin directory (server + TUI parts) and remove the
 /// legacy v1 single-file plugin. Same detection/consent rules as
 /// install_if_detected; returns a process exit code (0 = success/skipped).
-fn install_opencode_plugin(force: bool, detected: bool, home: &Path) -> i32 {
+fn install_opencode_plugin(force: bool, detected: bool, config_dir: &Path) -> i32 {
     if !force && !detected {
         return 0;
     }
@@ -462,10 +475,10 @@ fn install_opencode_plugin(force: bool, detected: bool, home: &Path) -> i32 {
     if detected {
         println!();
         println!("OpenCode detected — installing the code-trace plugin.");
-        println!("  {}", opencode_plugin_dir(home).display());
+        println!("  {}", opencode_plugin_dir(config_dir).display());
     }
 
-    let dir = opencode_plugin_dir(home);
+    let dir = opencode_plugin_dir(config_dir);
     let mut failed = false;
     for (name, contents) in [
         ("index.ts", OPENCODE_PLUGIN_SERVER),
@@ -480,7 +493,7 @@ fn install_opencode_plugin(force: bool, detected: bool, home: &Path) -> i32 {
     // A leftover v1 plugin file fails to load on opencode v2 and its error
     // masks the ported plugin, so remove it even if the fresh install
     // failed partway.
-    let legacy = opencode_legacy_plugin_path(home);
+    let legacy = opencode_legacy_plugin_path(config_dir);
     if legacy.is_file() {
         match std::fs::remove_file(&legacy) {
             Ok(()) => println!("Removed legacy OpenCode plugin {}", legacy.display()),
@@ -588,7 +601,12 @@ pub fn run(args: &[String]) -> i32 {
 
     if install_opencode || offer_opencode {
         let path = std::env::var("PATH").unwrap_or_default();
-        code |= install_opencode_plugin(install_opencode, opencode_detected(&home, &path), &home);
+        let config_dir = opencode_config_dir(&home);
+        code |= install_opencode_plugin(
+            install_opencode,
+            opencode_detected(&config_dir, &path),
+            &config_dir,
+        );
     }
 
     if install_pi || offer_pi {
@@ -616,6 +634,10 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serialises tests that set `OPENCODE_CONFIG_DIR` (the only env var the
+    /// setup code reads), so no sibling test resolves a path through it.
+    static ENV_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use serde_json::json;
 
     /// Commands of every code-trace Stop hook in the document, in order.
@@ -905,13 +927,13 @@ mod tests {
     }
 
     #[test]
-    fn plugin_paths_are_under_home() {
+    fn plugin_paths_are_relative_to_the_config_dir() {
         assert_eq!(
-            opencode_plugin_dir(Path::new("/home/x")),
+            opencode_plugin_dir(Path::new("/home/x/.config/opencode")),
             Path::new("/home/x/.config/opencode/plugins/code-trace")
         );
         assert_eq!(
-            opencode_legacy_plugin_path(Path::new("/home/x")),
+            opencode_legacy_plugin_path(Path::new("/home/x/.config/opencode")),
             Path::new("/home/x/.config/opencode/plugins/code-trace.ts")
         );
         assert_eq!(
@@ -921,19 +943,49 @@ mod tests {
     }
 
     #[test]
+    fn opencode_config_dir_honours_opencode_config_dir_env() {
+        // opencode loads its config (and plugins) from $OPENCODE_CONFIG_DIR
+        // when set — the same override ai-plugins' install.sh honours — so
+        // the installer must write the plugin there too, or it lands where
+        // opencode never looks. An empty value means unset, matching
+        // install.sh's `${OPENCODE_CONFIG_DIR:-...}` defaulting.
+        let _guard = ENV_OVERRIDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = temp_home("oc-config-dir");
+        let custom = home.join("custom-opencode-config");
+
+        std::env::set_var("OPENCODE_CONFIG_DIR", &custom);
+        let resolved = opencode_config_dir(&home);
+        std::env::remove_var("OPENCODE_CONFIG_DIR");
+
+        assert_eq!(resolved, custom);
+
+        std::env::set_var("OPENCODE_CONFIG_DIR", "");
+        let resolved = opencode_config_dir(&home);
+        std::env::remove_var("OPENCODE_CONFIG_DIR");
+
+        assert_eq!(
+            resolved,
+            home.join(".config/opencode"),
+            "an empty override must fall back to the default location"
+        );
+    }
+
+    #[test]
     fn opencode_detected_only_when_config_dir_exists() {
         let home = temp_home("oc-detect");
-        assert!(!opencode_detected(&home, ""));
-        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
-        assert!(opencode_detected(&home, ""));
+        let config_dir = home.join("absent-config-dir");
+        assert!(!opencode_detected(&config_dir, ""));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        assert!(opencode_detected(&config_dir, ""));
     }
 
     #[test]
     fn opencode_detected_when_binary_on_path_without_config_dir() {
         // A fresh bootstrap installs the opencode binary and code-trace before
-        // opencode has ever run, so ~/.config/opencode does not exist yet.
+        // opencode has ever run, so the config dir does not exist yet.
         // Detection must still succeed via the binary on PATH.
         let home = temp_home("oc-detect-path");
+        let config_dir = home.join("absent-config-dir");
         let bin = home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let exe = bin.join("opencode");
@@ -947,11 +999,11 @@ mod tests {
         }
 
         assert!(
-            !opencode_detected(&home, ""),
+            !opencode_detected(&config_dir, ""),
             "empty PATH must not detect opencode"
         );
         assert!(
-            opencode_detected(&home, bin.to_str().unwrap()),
+            opencode_detected(&config_dir, bin.to_str().unwrap()),
             "opencode binary on PATH must be detected without a config dir"
         );
     }
@@ -961,11 +1013,12 @@ mod tests {
         // A same-named file without the executable bit is not a runnable
         // opencode and must not count as detection.
         let home = temp_home("oc-detect-noexec");
+        let config_dir = home.join("absent-config-dir");
         let bin = home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("opencode"), "not a program").unwrap();
 
-        assert!(!opencode_detected(&home, bin.to_str().unwrap()));
+        assert!(!opencode_detected(&config_dir, bin.to_str().unwrap()));
     }
 
     #[test]
@@ -986,16 +1039,16 @@ mod tests {
 
     #[test]
     fn install_opencode_plugin_writes_both_parts_and_removes_legacy_file() {
-        let home = temp_home("install-oc");
+        let config_dir = temp_home("install-oc");
         // Simulate a v1-era install: the legacy single-file plugin exists.
-        let legacy = opencode_legacy_plugin_path(&home);
+        let legacy = opencode_legacy_plugin_path(&config_dir);
         install_plugin(&legacy, "// v1 plugin").unwrap();
         assert!(legacy.is_file());
 
         // force = true, so detection is not required.
-        assert_eq!(install_opencode_plugin(true, false, &home), 0);
+        assert_eq!(install_opencode_plugin(true, false, &config_dir), 0);
 
-        let dir = opencode_plugin_dir(&home);
+        let dir = opencode_plugin_dir(&config_dir);
         assert!(dir.join("index.ts").is_file());
         assert!(dir.join("tui.ts").is_file());
         assert_eq!(
@@ -1013,8 +1066,8 @@ mod tests {
 
     #[test]
     fn install_opencode_plugin_skips_when_not_detected_and_not_forced() {
-        let home = temp_home("install-oc-skip");
-        assert_eq!(install_opencode_plugin(false, false, &home), 0);
-        assert!(!opencode_plugin_dir(&home).join("index.ts").exists());
+        let config_dir = temp_home("install-oc-skip");
+        assert_eq!(install_opencode_plugin(false, false, &config_dir), 0);
+        assert!(!opencode_plugin_dir(&config_dir).join("index.ts").exists());
     }
 }
