@@ -234,9 +234,41 @@ fn pi_extension_path(home: &Path) -> PathBuf {
 }
 
 /// OpenCode is considered present if its config directory (or config file)
-/// exists under `home`.
-fn opencode_detected(home: &Path) -> bool {
-    home.join(".config/opencode").is_dir() || home.join(".config/opencode/opencode.json").is_file()
+/// exists under `home`, or if an executable `opencode` is on `path` (a
+/// colon-separated PATH string). The binary check matters on a fresh machine:
+/// `~/.config/opencode` is only created when opencode first *runs*, but a
+/// bootstrap that installs opencode and then code-trace still wants the
+/// plugin wired up before that first run.
+fn opencode_detected(home: &Path, path: &str) -> bool {
+    home.join(".config/opencode").is_dir()
+        || home.join(".config/opencode/opencode.json").is_file()
+        || binary_on_path(path, "opencode")
+}
+
+/// True if `name` resolves to an executable file in any entry of the
+/// colon-separated `path` (an empty entry means the current directory, per
+/// usual PATH semantics).
+fn binary_on_path(path: &str, name: &str) -> bool {
+    path.split(':').any(|dir| {
+        let candidate = Path::new(dir).join(name);
+        candidate.is_file() && is_executable(&candidate)
+    })
+}
+
+/// True if `path` is a file with at least one execute bit set. On non-unix
+/// platforms any file counts (there is no execute bit to check).
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 /// Pi is considered present if its agent directory exists under `home`.
@@ -555,7 +587,8 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     if install_opencode || offer_opencode {
-        code |= install_opencode_plugin(install_opencode, opencode_detected(&home), &home);
+        let path = std::env::var("PATH").unwrap_or_default();
+        code |= install_opencode_plugin(install_opencode, opencode_detected(&home, &path), &home);
     }
 
     if install_pi || offer_pi {
@@ -890,9 +923,49 @@ mod tests {
     #[test]
     fn opencode_detected_only_when_config_dir_exists() {
         let home = temp_home("oc-detect");
-        assert!(!opencode_detected(&home));
+        assert!(!opencode_detected(&home, ""));
         std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
-        assert!(opencode_detected(&home));
+        assert!(opencode_detected(&home, ""));
+    }
+
+    #[test]
+    fn opencode_detected_when_binary_on_path_without_config_dir() {
+        // A fresh bootstrap installs the opencode binary and code-trace before
+        // opencode has ever run, so ~/.config/opencode does not exist yet.
+        // Detection must still succeed via the binary on PATH.
+        let home = temp_home("oc-detect-path");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("opencode");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&exe).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&exe, perms).unwrap();
+        }
+
+        assert!(
+            !opencode_detected(&home, ""),
+            "empty PATH must not detect opencode"
+        );
+        assert!(
+            opencode_detected(&home, bin.to_str().unwrap()),
+            "opencode binary on PATH must be detected without a config dir"
+        );
+    }
+
+    #[test]
+    fn opencode_not_detected_for_non_executable_file_on_path() {
+        // A same-named file without the executable bit is not a runnable
+        // opencode and must not count as detection.
+        let home = temp_home("oc-detect-noexec");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("opencode"), "not a program").unwrap();
+
+        assert!(!opencode_detected(&home, bin.to_str().unwrap()));
     }
 
     #[test]
