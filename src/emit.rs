@@ -74,6 +74,15 @@ fn tool_calls_from_assistants(assistant_msgs: &[Value]) -> Vec<Value> {
     calls
 }
 
+/// What a batch is allowed to carry. `CostOnly` (the default operating mode)
+/// sends model, token usage, tags and metadata but no conversation content, so
+/// cost tracking works without any risk of leaking confidential material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentMode {
+    CostOnly,
+    Full,
+}
+
 /// Build a batch of ingestion events for one turn.
 pub fn build_ingestion_batch(
     session_id: &str,
@@ -83,19 +92,37 @@ pub fn build_ingestion_batch(
     tags: &[String],
     source: Source,
     user_id: Option<&str>,
+    mode: ContentMode,
 ) -> Vec<Value> {
-    let masking = mask::enabled();
-
     let user_text_raw = transcript::extract_text(transcript::get_content(&turn.user_msg));
-    let (user_text_masked, user_redacted) = mask_text(&user_text_raw, masking);
-    let (user_text, mut user_text_meta) = truncate(&user_text_masked);
-    note_redactions(&mut user_text_meta, user_redacted);
-
     let last_assistant = turn.assistant_msgs.last().unwrap();
     let assistant_text_raw = transcript::extract_text(transcript::get_content(last_assistant));
-    let (assistant_text_masked, assistant_redacted) = mask_text(&assistant_text_raw, masking);
-    let (assistant_text, mut assistant_text_meta) = truncate(&assistant_text_masked);
-    note_redactions(&mut assistant_text_meta, assistant_redacted);
+
+    // Full mode prepares masked, truncated content. Cost-only mode must never
+    // read content into the batch — only its raw byte length is kept, so no
+    // conversation text, hash, or truncation detail can reach Langfuse.
+    let content = match mode {
+        ContentMode::Full => {
+            let masking = mask::enabled();
+            let (user_text_masked, user_redacted) = mask_text(&user_text_raw, masking);
+            let (user_text, mut user_text_meta) = truncate(&user_text_masked);
+            note_redactions(&mut user_text_meta, user_redacted);
+            let (assistant_text_masked, assistant_redacted) =
+                mask_text(&assistant_text_raw, masking);
+            let (assistant_text, mut assistant_text_meta) = truncate(&assistant_text_masked);
+            note_redactions(&mut assistant_text_meta, assistant_redacted);
+            Some((user_text, user_text_meta, assistant_text, assistant_text_meta))
+        }
+        ContentMode::CostOnly => None,
+    };
+
+    let (user_meta, assistant_meta) = match &content {
+        Some((_, user_meta, _, assistant_meta)) => (user_meta.clone(), assistant_meta.clone()),
+        None => (
+            json!({"orig_len": user_text_raw.len()}),
+            json!({"orig_len": assistant_text_raw.len()}),
+        ),
+    };
 
     let model = transcript::get_model(&turn.assistant_msgs[0]);
     let tool_calls = tool_calls_from_assistants(&turn.assistant_msgs);
@@ -119,26 +146,44 @@ pub fn build_ingestion_batch(
     let mut events: Vec<Value> = Vec::new();
 
     // 1. trace-create
-    let mut trace_body = json!({
-        "id": trace_id,
-        "timestamp": now,
-        "name": format!("{} - Turn {turn_num}", source.trace_name_prefix()),
-        "sessionId": session_id,
-        "input": json!({"role": "user", "content": user_text}),
-        "output": json!({"role": "assistant", "content": assistant_text}),
-        "tags": tags,
-        "metadata": {
-            "source": source.as_str(),
-            "session_id": session_id,
-            "turn_number": turn_num,
-            "transcript_path": transcript_path.to_string_lossy(),
-            "user_text": user_text_meta,
-        },
-    });
+    let mut trace_metadata = serde_json::Map::new();
+    trace_metadata.insert("source".to_string(), json!(source.as_str()));
+    trace_metadata.insert("session_id".to_string(), json!(session_id));
+    trace_metadata.insert("turn_number".to_string(), json!(turn_num));
+    // Omitted in cost-only mode: the path embeds the project directory name and
+    // nothing downstream needs it (purge works from local state).
+    if content.is_some() {
+        trace_metadata.insert(
+            "transcript_path".to_string(),
+            json!(transcript_path.to_string_lossy()),
+        );
+    }
+    trace_metadata.insert("user_text".to_string(), user_meta);
+
+    let mut trace_body = serde_json::Map::new();
+    trace_body.insert("id".to_string(), json!(trace_id));
+    trace_body.insert("timestamp".to_string(), json!(now));
+    trace_body.insert(
+        "name".to_string(),
+        json!(format!("{} - Turn {turn_num}", source.trace_name_prefix())),
+    );
+    trace_body.insert("sessionId".to_string(), json!(session_id));
+    if let Some((user_text, _, assistant_text, _)) = &content {
+        trace_body.insert(
+            "input".to_string(),
+            json!({"role": "user", "content": user_text}),
+        );
+        trace_body.insert(
+            "output".to_string(),
+            json!({"role": "assistant", "content": assistant_text}),
+        );
+    }
+    trace_body.insert("tags".to_string(), json!(tags));
+    trace_body.insert("metadata".to_string(), Value::Object(trace_metadata));
     // Omitted entirely when unconfigured so Langfuse leaves the trace unassigned
     // rather than grouping every untagged run under an empty user.
     if let Some(uid) = user_id {
-        trace_body["userId"] = json!(uid);
+        trace_body.insert("userId".to_string(), json!(uid));
     }
     events.push(json!({
         "id": uuid::Uuid::new_v4().to_string(),
@@ -156,18 +201,20 @@ pub fn build_ingestion_batch(
     gen_body.insert("startTime".to_string(), json!(now));
     gen_body.insert("endTime".to_string(), json!(now));
     gen_body.insert("model".to_string(), json!(model));
-    gen_body.insert(
-        "input".to_string(),
-        json!({"role": "user", "content": user_text}),
-    );
-    gen_body.insert(
-        "output".to_string(),
-        json!({"role": "assistant", "content": assistant_text}),
-    );
+    if let Some((user_text, _, assistant_text, _)) = &content {
+        gen_body.insert(
+            "input".to_string(),
+            json!({"role": "user", "content": user_text}),
+        );
+        gen_body.insert(
+            "output".to_string(),
+            json!({"role": "assistant", "content": assistant_text}),
+        );
+    }
     gen_body.insert(
         "metadata".to_string(),
         json!({
-            "assistant_text": assistant_text_meta,
+            "assistant_text": assistant_meta,
             "tool_count": tool_calls.len(),
         }),
     );
@@ -228,8 +275,11 @@ pub fn build_ingestion_batch(
         "body": Value::Object(gen_body),
     }));
 
-    // 3. span-create for each tool call
-    for tc in &tool_calls {
+    // 3. span-create for each tool call (full-content mode only; tool calls are
+    // dropped entirely in cost-only mode)
+    if mode == ContentMode::Full {
+        let masking = mask::enabled();
+        for tc in &tool_calls {
         let tool_id_str = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let tool_name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
 
@@ -289,6 +339,7 @@ pub fn build_ingestion_batch(
                 },
             }
         }));
+        }
     }
 
     events
@@ -390,7 +441,7 @@ mod tests {
     fn builds_trace_and_generation_events() {
         use crate::source::Source;
         let turn = make_simple_turn();
-        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None);
+        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None, ContentMode::Full);
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["type"], "trace-create");
         assert_eq!(events[1]["type"], "generation-create");
@@ -401,7 +452,7 @@ mod tests {
         use crate::source::Source;
         let turn = make_simple_turn();
         let tags = vec!["claude-code".to_string(), "repo:myrepo".to_string()];
-        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &tags, Source::ClaudeCode, None);
+        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &tags, Source::ClaudeCode, None, ContentMode::Full);
         let trace_tags = events[0]["body"]["tags"].as_array().unwrap();
         assert_eq!(trace_tags.len(), 2);
         assert_eq!(trace_tags[0], "claude-code");
@@ -421,7 +472,7 @@ mod tests {
             ]}})],
             tool_results_by_id: tool_results,
         };
-        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None);
+        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None, ContentMode::Full);
         assert_eq!(events.len(), 3);
         assert_eq!(events[2]["type"], "span-create");
         assert_eq!(events[2]["body"]["name"], "Tool: Bash");
@@ -431,7 +482,7 @@ mod tests {
     fn opencode_source_uses_correct_trace_name() {
         use crate::source::Source;
         let turn = make_simple_turn();
-        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["opencode".to_string()], Source::Opencode, None);
+        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["opencode".to_string()], Source::Opencode, None, ContentMode::Full);
         assert_eq!(events[0]["body"]["name"], "OpenCode - Turn 1");
         assert_eq!(events[0]["body"]["metadata"]["source"], "opencode");
     }
@@ -440,7 +491,7 @@ mod tests {
     fn generation_event_has_no_usage_details_without_usage_block() {
         use crate::source::Source;
         let turn = make_simple_turn();
-        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None);
+        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None, ContentMode::Full);
         assert!(events[1]["body"].get("usageDetails").is_none());
     }
 
@@ -466,7 +517,7 @@ mod tests {
             })],
             tool_results_by_id: HashMap::new(),
         };
-        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None);
+        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None, ContentMode::Full);
         let usage = &events[1]["body"]["usageDetails"];
         assert_eq!(usage["input"], 10);
         assert_eq!(usage["output"], 20);
@@ -509,7 +560,7 @@ mod tests {
             ],
             tool_results_by_id: HashMap::new(),
         };
-        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None);
+        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None, ContentMode::Full);
         let usage = &events[1]["body"]["usageDetails"];
         assert_eq!(usage["input"], 25);
         assert_eq!(usage["output"], 13);
@@ -544,7 +595,7 @@ mod tests {
             ],
             tool_results_by_id: HashMap::new(),
         };
-        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None);
+        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None, ContentMode::Full);
         let usage = &events[1]["body"]["usageDetails"];
         // Input is summed across both assistant messages (AC3.1 unchanged).
         assert_eq!(usage["input"], 50);
@@ -575,7 +626,7 @@ mod tests {
             })],
             tool_results_by_id: HashMap::new(),
         };
-        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None);
+        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None, ContentMode::Full);
         let usage = &events[1]["body"]["usageDetails"];
         // usageDetails still exists (summed input) but carries no current_context_size (AC4.2).
         assert_eq!(usage["input"], 5);
@@ -614,7 +665,7 @@ mod tests {
             ],
             tool_results_by_id: HashMap::new(),
         };
-        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None);
+        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None, ContentMode::Full);
         let usage = &events[1]["body"]["usageDetails"];
         // Reverse scan skips msg B (no usage block) and falls back to msg A
         // (10+4+0+0 = 14), even though msg B is chronologically last (AC2.2).
@@ -625,7 +676,7 @@ mod tests {
     fn trace_event_carries_user_id_when_set() {
         use crate::source::Source;
         let turn = make_simple_turn();
-        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, Some("doug@example.com"));
+        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, Some("doug@example.com"), ContentMode::Full);
         assert_eq!(events[0]["body"]["userId"], "doug@example.com");
     }
 
@@ -633,8 +684,126 @@ mod tests {
     fn trace_event_omits_user_id_when_unset() {
         use crate::source::Source;
         let turn = make_simple_turn();
-        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None);
+        let events = build_ingestion_batch("sess1", 1, &turn, Path::new("/tmp/t.jsonl"), &["claude-code".to_string()], Source::ClaudeCode, None, ContentMode::Full);
         assert!(events[0]["body"].get("userId").is_none());
+    }
+
+    // A turn whose prompt, reply, tool input and tool result each carry a
+    // distinctive marker, so a leak test can search the whole serialised batch.
+    fn marker_turn() -> Turn {
+        let mut tool_results = HashMap::new();
+        tool_results.insert("tu_1".to_string(), json!("MARK_TOOLOUT"));
+        Turn {
+            user_msg: json!({"type":"user","message":{"role":"user","content":"MARK_PROMPT_é"}}),
+            assistant_msgs: vec![json!({"type":"assistant","message":{
+                "id":"m1","role":"assistant","model":"claude","content":[
+                    {"type":"text","text":"MARK_REPLY"},
+                    {"type":"tool_use","id":"tu_1","name":"Bash",
+                     "input":{"command":"MARK_TOOLIN"}}
+                ],
+                "usage":{"input_tokens":10,"output_tokens":20}
+            }})],
+            tool_results_by_id: tool_results,
+        }
+    }
+
+    #[test]
+    fn cost_only_leaks_no_content() {
+        use crate::source::Source;
+        let turn = marker_turn();
+        let events = build_ingestion_batch(
+            "sess1", 1, &turn, Path::new("/tmp/t.jsonl"),
+            &["claude-code".to_string()], Source::ClaudeCode, None,
+            ContentMode::CostOnly,
+        );
+
+        let serialised = serde_json::to_string(&events).unwrap();
+        for needle in ["MARK_", "sha256", "transcript_path", "redacted", "truncated"] {
+            assert!(
+                !serialised.contains(needle),
+                "cost-only batch leaked {needle:?}: {serialised}"
+            );
+        }
+        assert!(
+            !events.iter().any(|e| e["type"] == "span-create"),
+            "cost-only mode must emit no tool spans"
+        );
+        assert_eq!(events.len(), 2);
+        assert!(events[0]["body"].get("input").is_none());
+        assert!(events[0]["body"].get("output").is_none());
+        assert!(events[1]["body"].get("input").is_none());
+        assert!(events[1]["body"].get("output").is_none());
+    }
+
+    #[test]
+    fn cost_only_keeps_usage_tags_and_lengths() {
+        use crate::source::Source;
+        let turn = marker_turn();
+        let prompt = "MARK_PROMPT_é"; // 14 bytes, 13 chars
+        let events = build_ingestion_batch(
+            "sess1", 1, &turn, Path::new("/tmp/t.jsonl"),
+            &["claude-code".to_string(), "repo:r".to_string()],
+            Source::ClaudeCode, Some("u@x"), ContentMode::CostOnly,
+        );
+
+        let trace = &events[0]["body"];
+        assert_eq!(trace["tags"], json!(["claude-code", "repo:r"]));
+        assert_eq!(trace["userId"], "u@x");
+        assert_eq!(trace["sessionId"], "sess1");
+        assert_eq!(trace["metadata"]["turn_number"], 1);
+        assert_eq!(trace["metadata"]["source"], "claude-code");
+        assert_eq!(
+            trace["metadata"]["user_text"],
+            json!({"orig_len": prompt.len()}),
+            "orig_len is bytes, not chars"
+        );
+
+        let gen = &events[1]["body"];
+        assert_eq!(gen["model"], "claude");
+        assert_eq!(gen["usageDetails"]["input"], 10);
+        assert_eq!(gen["usageDetails"]["output"], 20);
+        assert_eq!(gen["metadata"]["tool_count"], 1);
+        assert_eq!(gen["metadata"]["assistant_text"], json!({"orig_len": "MARK_REPLY".len()}));
+    }
+
+    #[test]
+    fn cost_only_tool_only_turn() {
+        use crate::source::Source;
+        let turn = Turn {
+            user_msg: json!({"type":"user","message":{"role":"user","content":"do it"}}),
+            assistant_msgs: vec![json!({"type":"assistant","message":{
+                "id":"m1","role":"assistant","model":"claude","content":[
+                    {"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"ls"}}
+                ],
+                "usage":{"input_tokens":1,"output_tokens":2}
+            }})],
+            tool_results_by_id: HashMap::new(),
+        };
+        let events = build_ingestion_batch(
+            "sess1", 1, &turn, Path::new("/tmp/t.jsonl"),
+            &["claude-code".to_string()], Source::ClaudeCode, None,
+            ContentMode::CostOnly,
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["body"]["metadata"]["assistant_text"]["orig_len"], 0);
+        assert_eq!(events[1]["body"]["metadata"]["tool_count"], 1);
+    }
+
+    #[test]
+    fn full_mode_still_sends_content() {
+        use crate::source::Source;
+        let turn = marker_turn();
+        let events = build_ingestion_batch(
+            "sess1", 1, &turn, Path::new("/tmp/t.jsonl"),
+            &["claude-code".to_string()], Source::ClaudeCode, None,
+            ContentMode::Full,
+        );
+        assert_eq!(events.len(), 3);
+        assert!(events[0]["body"]["input"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("MARK_PROMPT"));
+        assert_eq!(events[0]["body"]["metadata"]["transcript_path"], "/tmp/t.jsonl");
     }
 
     #[test]
@@ -684,6 +853,7 @@ mod tests {
         let events = build_ingestion_batch(
             "sess1", 1, &turn, Path::new("/tmp/t.jsonl"),
             &["claude-code".to_string()], Source::ClaudeCode, None,
+            ContentMode::Full,
         );
 
         // Prompt (trace input) redacted, count recorded in metadata.
@@ -709,6 +879,7 @@ mod tests {
         let events = build_ingestion_batch(
             "sess1", 1, &turn, Path::new("/tmp/t.jsonl"),
             &["claude-code".to_string()], Source::ClaudeCode, None,
+            ContentMode::Full,
         );
         std::env::remove_var("CODE_TRACE_MASK_SECRETS");
 
