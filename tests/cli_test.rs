@@ -585,6 +585,25 @@ fn status_reports_counts() {
 }
 
 #[test]
+fn status_reports_cost_only_by_default() {
+    let env = TestEnv::new();
+    let (code, out, _) = env.run(&["status"], None);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("content: cost-only (set CODE_TRACE_INCLUDE_CONTENT=true to send turn content)"),
+        "got: {out}"
+    );
+}
+
+#[test]
+fn status_reports_full_content_when_enabled() {
+    let env = TestEnv::new().with_env("CODE_TRACE_INCLUDE_CONTENT", "true");
+    let (code, out, _) = env.run(&["status"], None);
+    assert_eq!(code, 0);
+    assert!(out.contains("content: full"), "got: {out}");
+}
+
+#[test]
 fn sessions_lists_most_recent_first() {
     let env = TestEnv::new();
     let mut state = State::default();

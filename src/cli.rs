@@ -86,6 +86,11 @@ pub fn status() -> i32 {
         (false, Some(_)) => println!("tracing: disabled (keys configured, TRACE_TO_LANGFUSE not true)"),
         (false, None) => println!("tracing: not configured"),
     }
+    if langfuse::include_content() {
+        println!("content: full");
+    } else {
+        println!("content: cost-only (set CODE_TRACE_INCLUDE_CONTENT=true to send turn content)");
+    }
     let st = state::load_state();
     let suppressed = st.sessions.values().filter(|r| r.suppressed).count();
     let active = st.sessions.len() - suppressed;
