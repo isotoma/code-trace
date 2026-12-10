@@ -84,6 +84,9 @@ pub enum ContentMode {
 }
 
 /// Build a batch of ingestion events for one turn.
+// Eight arguments (the pre-existing seven plus `mode`); a struct would churn
+// every call site for no clarity gain.
+#[allow(clippy::too_many_arguments)]
 pub fn build_ingestion_batch(
     session_id: &str,
     turn_num: u32,
