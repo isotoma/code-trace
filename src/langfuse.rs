@@ -20,6 +20,17 @@ pub fn require_git_repo() -> bool {
     }
 }
 
+/// Whether turn content (prompts, replies, tool calls) is sent to Langfuse.
+/// Defaults to `false`: only model, token usage, tags and metadata are sent, so
+/// cost tracking works without conversation content. Set
+/// `CODE_TRACE_INCLUDE_CONTENT=true` to send content.
+pub fn include_content() -> bool {
+    match std::env::var("CODE_TRACE_INCLUDE_CONTENT") {
+        Ok(v) => v.trim().eq_ignore_ascii_case("true"),
+        Err(_) => false,
+    }
+}
+
 /// Resolve Langfuse credentials and host from the environment.
 /// Returns None when either key is missing.
 pub fn config_from_env() -> Option<LangfuseConfig> {
@@ -181,6 +192,25 @@ mod tests {
         assert!(require_git_repo(), "empty is not \"false\" -> restriction on");
 
         std::env::remove_var("CODE_TRACE_REQUIRE_GIT_REPO");
+    }
+
+    #[test]
+    fn include_content_defaults_false() {
+        // Only this test touches CODE_TRACE_INCLUDE_CONTENT.
+        std::env::remove_var("CODE_TRACE_INCLUDE_CONTENT");
+        assert!(!include_content(), "unset -> cost-only");
+        for (v, want) in [
+            ("true", true),
+            (" TRUE ", true),
+            ("false", false),
+            ("", false),
+            ("yes", false),
+            ("1", false),
+        ] {
+            std::env::set_var("CODE_TRACE_INCLUDE_CONTENT", v);
+            assert_eq!(include_content(), want, "value {v:?}");
+        }
+        std::env::remove_var("CODE_TRACE_INCLUDE_CONTENT");
     }
 
     #[test]

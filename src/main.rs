@@ -128,6 +128,13 @@ fn run() -> i32 {
     let suppressed = global_state.is_suppressed(&session_id);
     state::save_state(&global_state);
 
+    // Resolved once: cost-only is the default, full content only when opted in.
+    let content_mode = if langfuse::include_content() {
+        emit::ContentMode::Full
+    } else {
+        emit::ContentMode::CostOnly
+    };
+
     match input {
         payload::Input::ClaudeCode {
             session_id: _,
@@ -190,6 +197,7 @@ fn run() -> i32 {
                     &env_tags,
                     source,
                     user_id.as_deref(),
+                    content_mode,
                 );
                 all_events.extend(events);
             }
@@ -251,6 +259,7 @@ fn run() -> i32 {
                     &env_tags,
                     source,
                     user_id.as_deref(),
+                    content_mode,
                 );
                 all_events.extend(events);
             }
@@ -312,6 +321,7 @@ fn run() -> i32 {
                     &env_tags,
                     source,
                     user_id.as_deref(),
+                    content_mode,
                 );
                 all_events.extend(events);
             }
