@@ -153,7 +153,8 @@ Environment variables take precedence over the config file. This is useful for p
 | `LANGFUSE_BASE_URL` | No | Langfuse host (default: `https://cloud.langfuse.com`) |
 | `LANGFUSE_USER_ID` | No | User to attach to traces (typically your email); enables Langfuse's [user-scoped views](https://langfuse.com/docs/observability/features/users). Omitted when unset. |
 | `CODE_TRACE_REQUIRE_GIT_REPO` | No | Restrict tracing to sessions whose working directory is inside a git repository. Defaults to `true`; set to `false` to trace everywhere. |
-| `CODE_TRACE_MASK_SECRETS` | No | Redact shape-recognizable secrets (API keys, tokens, private keys) from trace content before sending. Defaults to `true`; set to `false` to disable. |
+| `CODE_TRACE_INCLUDE_CONTENT` | No | Send turn content (prompts, replies, tool calls) to Langfuse. Defaults to `false`: only model, token usage, tags and metadata are sent, so costs are tracked without conversation content. Set to `true` to include content. |
+| `CODE_TRACE_MASK_SECRETS` | No | Redact shape-recognizable secrets (API keys, tokens, private keys) from trace content before sending. Applies only when `CODE_TRACE_INCLUDE_CONTENT=true`. Defaults to `true`; set to `false` to disable. |
 | `CODE_TRACE_DEBUG` | No | Set to `true` for debug logging (alias: `CC_TRACE_DEBUG`) |
 
 The `CC_LANGFUSE_` prefix is also accepted for all Langfuse variables (e.g. `CC_LANGFUSE_PUBLIC_KEY`).
@@ -161,6 +162,12 @@ The `CC_LANGFUSE_` prefix is also accepted for all Langfuse variables (e.g. `CC_
 ## Privacy controls
 
 Once `TRACE_TO_LANGFUSE=true` is set, every session traces by default. When working with confidential data, individual sessions can be paused, inspected, and purged without touching the global flag or other concurrently-running agents.
+
+### Cost-only mode (default)
+
+By default code-trace sends **no conversation content** to Langfuse. Each turn still produces a trace and a generation carrying the model, token usage (including cache read/write and current context size), tags (repo, org, branch, user, host, OS, agent version), `userId`, session id and turn number, `source`, and each message's original byte length (`orig_len`) plus `tool_count`. Prompts, replies, tool inputs/outputs, tool spans, content hashes and the transcript path are never sent, so a cost dashboard works without any risk of leaking confidential material.
+
+Set `CODE_TRACE_INCLUDE_CONTENT=true` to send full turn content. Existing users upgrading must set this to keep the previous behaviour. Secret masking and the `sha256`/`truncated` metadata only apply in full-content mode. `code-trace status` reports which mode is active.
 
 ### CLI
 
@@ -193,7 +200,7 @@ Known limitation: `TRACE_TO_LANGFUSE=false` is an on/off switch, not a privacy c
 
 ### Secret masking
 
-By default (`CODE_TRACE_MASK_SECRETS=true`), trace content is scanned for shape-recognizable secrets — private-key blocks, AWS key ids, GitHub/Slack/Google/Stripe/Anthropic/OpenAI tokens, JWTs, `Bearer` headers, and credentials embedded in URLs — and each match is replaced with a typed placeholder such as `[REDACTED:github-token]` before anything is sent. Masking covers the user prompt, the assistant reply, and every tool call's input (including structured JSON inputs) and output. A per-field redaction count is recorded in the trace metadata (`"redacted": N`) so you can see masking fired without seeing what was masked. Set `CODE_TRACE_MASK_SECRETS=false` to disable.
+When full content is enabled (`CODE_TRACE_INCLUDE_CONTENT=true`, with `CODE_TRACE_MASK_SECRETS=true` by default), trace content is scanned for shape-recognizable secrets — private-key blocks, AWS key ids, GitHub/Slack/Google/Stripe/Anthropic/OpenAI tokens, JWTs, `Bearer` headers, and credentials embedded in URLs — and each match is replaced with a typed placeholder such as `[REDACTED:github-token]` before anything is sent. Masking covers the user prompt, the assistant reply, and every tool call's input (including structured JSON inputs) and output. A per-field redaction count is recorded in the trace metadata (`"redacted": N`) so you can see masking fired without seeing what was masked. Set `CODE_TRACE_MASK_SECRETS=false` to disable.
 
 This is **best-effort**: it catches secrets with recognizable shapes but will miss novel or unstructured ones. It reduces leakage, it does not eliminate it — `pause` and the git-repo restriction remain the airtight controls for confidential work.
 
